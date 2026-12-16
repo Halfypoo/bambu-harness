@@ -2,9 +2,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { A1_MINI, assertWholeNumber } from "./a1mini.js";
+import { LIMITS } from "./allow.js";
 import { fail } from "./errors.js";
-import { inspectGcode3mf, readZipEntry } from "./gcode3mf.js";
-import { summarizeGcode } from "./gcode-summary.js";
+import { forEachZipEntryLine, inspectGcode3mf } from "./gcode3mf.js";
+import { createGcodeSummarizer } from "./gcode-summary.js";
 import { assertPrintableModel, inspectModelFile } from "./mesh.js";
 import { renderToolpathPng } from "./preview.js";
 import { flattenProfile, officialProfilePaths, profilesRootFromBinary } from "./profiles.js";
@@ -317,10 +318,21 @@ export async function runSlice({ modelPath, options, flags }) {
     }
     const buf = fs.readFileSync(out);
     const inspection = inspectGcode3mf(buf, 1);
-    const gcodeBuf = readZipEntry(buf, inspection.platePath);
-    if (!gcodeBuf) fail(`sliced file is missing ${inspection.platePath}`, { exitCode: 4, code: "bad_3mf" });
-    const gcode = gcodeBuf.toString("utf8");
-    const summary = summarizeGcode(gcode);
+    const summarizer = createGcodeSummarizer();
+    // renderToolpathPng only reads this many characters.
+    const previewLimit = 2_000_000;
+    let preview = "";
+    let previewLines = 0;
+    const found = forEachZipEntryLine(buf, inspection.platePath, (line) => {
+      summarizer.addLine(line);
+      if (preview.length >= previewLimit) return;
+      const piece = previewLines > 0 ? `\n${line}` : line;
+      previewLines += 1;
+      const room = previewLimit - preview.length;
+      preview += piece.length <= room ? piece : piece.slice(0, room);
+    }, { maxBytes: LIMITS.maxPlateGcodeBytes });
+    if (!found) fail(`sliced file is missing ${inspection.platePath}`, { exitCode: 4, code: "bad_3mf" });
+    const summary = summarizer.finish();
     if (summary.extrusion.outside > 0) {
       fail(
         `sliced toolpath has ${summary.extrusion.outside} extruding moves outside the A1 mini ${A1_MINI.bedMm} mm cube. The file was written and was not sent to a printer.`,
@@ -332,7 +344,7 @@ export async function runSlice({ modelPath, options, flags }) {
       );
     }
     const previewPath = out.replace(/\.gcode\.3mf$/i, ".png");
-    const rendered = renderToolpathPng(gcode, A1_MINI.bedMm);
+    const rendered = renderToolpathPng(preview, A1_MINI.bedMm);
     fs.writeFileSync(previewPath, rendered.png, { mode: 0o600 });
     fs.chmodSync(previewPath, 0o600);
     const warnings = [...warningList(resultJson?.warning_message), ...inspection.warnings];

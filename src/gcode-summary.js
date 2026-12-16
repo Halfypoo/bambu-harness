@@ -9,59 +9,103 @@ function parseDuration(text) {
   return (hours ? Number(hours[1]) * 3600 : 0) + (minutes ? Number(minutes[1]) * 60 : 0) + (seconds ? Number(seconds[1]) : 0);
 }
 
-export function summarizeGcode(gcode) {
-  const text = String(gcode || "");
-  const header = text.slice(0, 120_000);
-  const modelTime = /model printing time:\s*([^;]+)/i.exec(header);
-  const totalTime = /total estimated time:\s*([^\n;]+)/i.exec(header);
-  const layers = /total layer number:\s*(\d+)/i.exec(header);
-  let grams = 0;
-  let gramHits = 0;
-  const gramRe = /filament used \[g\]\s*=\s*([0-9]+(?:\.[0-9]+)?)/gi;
-  let match;
-  while ((match = gramRe.exec(text))) {
-    grams += Number(match[1]);
-    gramHits += 1;
-  }
-  const bounds = extrusionBounds(text);
-  return {
-    estimatedTime: totalTime ? totalTime[1].trim() : null,
-    estimatedSeconds: totalTime ? parseDuration(totalTime[1]) : null,
-    modelTime: modelTime ? modelTime[1].trim() : null,
-    modelSeconds: modelTime ? parseDuration(modelTime[1]) : null,
-    filamentGrams: gramHits ? Math.round(grams * 1000) / 1000 : null,
-    layerCount: layers ? Number(layers[1]) : null,
-    extrusion: bounds,
-  };
-}
+const HEADER_CHARS = 120_000;
 
 export function isSlicedLayerMarker(line) {
   return /^;\s*CHANGE_LAYER\s*$/.test(line) || /^;\s*layer num\/total_layer_count:\s*\d+\//.test(line);
 }
 
-export function extrusionBounds(gcode) {
+function blankBounds() {
+  return {
+    moves: 0,
+    outside: 0,
+    minX: Infinity,
+    minY: Infinity,
+    minZ: Infinity,
+    maxX: -Infinity,
+    maxY: -Infinity,
+    maxZ: -Infinity,
+  };
+}
+
+function noteExtrusion(acc, nextX, nextY, nextZ, bed) {
+  acc.moves += 1;
+  acc.minX = Math.min(acc.minX, nextX);
+  acc.minY = Math.min(acc.minY, nextY);
+  acc.maxX = Math.max(acc.maxX, nextX);
+  acc.maxY = Math.max(acc.maxY, nextY);
+  if (nextZ !== null) {
+    acc.minZ = Math.min(acc.minZ, nextZ);
+    acc.maxZ = Math.max(acc.maxZ, nextZ);
+  }
+  if (nextX < -1 || nextY < -1 || nextX > bed + 1 || nextY > bed + 1 || (nextZ !== null && (nextZ < -1 || nextZ > bed + 1))) {
+    acc.outside += 1;
+  }
+}
+
+function boundsResult(acc) {
+  return {
+    moves: acc.moves,
+    outside: acc.outside,
+    min: acc.moves ? [round(acc.minX), round(acc.minY), Number.isFinite(acc.minZ) ? round(acc.minZ) : null] : null,
+    max: acc.moves ? [round(acc.maxX), round(acc.maxY), Number.isFinite(acc.maxZ) ? round(acc.maxZ) : null] : null,
+  };
+}
+
+function round(value) {
+  return Math.round(value * 1000) / 1000;
+}
+
+/**
+ * One-pass summary. finish() matches summarizeGcode: header regexes on the first
+ * 120,000 characters, filament grams over every line, extrusion gated on the
+ * first layer marker when any marker exists.
+ */
+export function createGcodeSummarizer() {
+  let header = "";
+  let headerLines = 0;
+  let headerDone = false;
+  let grams = 0;
+  let gramHits = 0;
+  const gramRe = /filament used \[g\]\s*=\s*([0-9]+(?:\.[0-9]+)?)/gi;
+
   let absolute = true;
   let relativeE = true;
   let x = null;
   let y = null;
   let z = null;
   let e = 0;
-  let minX = Infinity;
-  let minY = Infinity;
-  let minZ = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  let maxZ = -Infinity;
-  let moves = 0;
-  let outside = 0;
+  let seenMarker = false;
+  const beforeMarker = blankBounds();
+  const fromMarker = blankBounds();
   const bed = A1_MINI.bedMm;
-  const source = String(gcode || "");
-  const gated = source.split(/\r?\n/).some((line) => isSlicedLayerMarker(line));
-  let checking = !gated;
-  for (const raw of source.split(/\r?\n/)) {
-    if (gated && isSlicedLayerMarker(raw)) checking = true;
-    const code = raw.split(";", 1)[0].trim();
-    if (!code) continue;
+
+  function feedGrams(line) {
+    if (!/filament used/i.test(line)) return;
+    gramRe.lastIndex = 0;
+    let match;
+    while ((match = gramRe.exec(line))) {
+      grams += Number(match[1]);
+      gramHits += 1;
+    }
+  }
+
+  function addLine(line) {
+    if (!headerDone) {
+      const piece = headerLines > 0 ? `\n${line}` : line;
+      headerLines += 1;
+      const room = HEADER_CHARS - header.length;
+      if (piece.length <= room) header += piece;
+      else {
+        header += piece.slice(0, room);
+        headerDone = true;
+      }
+    }
+    feedGrams(line);
+    if (isSlicedLayerMarker(line)) seenMarker = true;
+    const acc = seenMarker ? fromMarker : beforeMarker;
+    const code = line.split(";", 1)[0].trim();
+    if (!code) return;
     const head = code.split(/\s+/, 1)[0].toUpperCase();
     if (head === "G90") absolute = true;
     else if (head === "G91") absolute = false;
@@ -83,35 +127,40 @@ export function extrusionBounds(gcode) {
           e = parsed.E;
         }
       }
-      if (checking && extruding && nextX !== null && nextY !== null) {
-        moves += 1;
-        minX = Math.min(minX, nextX);
-        minY = Math.min(minY, nextY);
-        maxX = Math.max(maxX, nextX);
-        maxY = Math.max(maxY, nextY);
-        if (nextZ !== null) {
-          minZ = Math.min(minZ, nextZ);
-          maxZ = Math.max(maxZ, nextZ);
-        }
-        if (nextX < -1 || nextY < -1 || nextX > bed + 1 || nextY > bed + 1 || (nextZ !== null && (nextZ < -1 || nextZ > bed + 1))) {
-          outside += 1;
-        }
-      }
+      if (extruding && nextX !== null && nextY !== null) noteExtrusion(acc, nextX, nextY, nextZ, bed);
       x = nextX;
       y = nextY;
       z = nextZ;
     }
   }
-  return {
-    moves,
-    outside,
-    min: moves ? [round(minX), round(minY), Number.isFinite(minZ) ? round(minZ) : null] : null,
-    max: moves ? [round(maxX), round(maxY), Number.isFinite(maxZ) ? round(maxZ) : null] : null,
-  };
+
+  function finish() {
+    const modelTime = /model printing time:\s*([^;]+)/i.exec(header);
+    const totalTime = /total estimated time:\s*([^\n;]+)/i.exec(header);
+    const layers = /total layer number:\s*(\d+)/i.exec(header);
+    return {
+      estimatedTime: totalTime ? totalTime[1].trim() : null,
+      estimatedSeconds: totalTime ? parseDuration(totalTime[1]) : null,
+      modelTime: modelTime ? modelTime[1].trim() : null,
+      modelSeconds: modelTime ? parseDuration(modelTime[1]) : null,
+      filamentGrams: gramHits ? Math.round(grams * 1000) / 1000 : null,
+      layerCount: layers ? Number(layers[1]) : null,
+      extrusion: boundsResult(seenMarker ? fromMarker : beforeMarker),
+    };
+  }
+
+  return { addLine, finish };
 }
 
-function round(value) {
-  return Math.round(value * 1000) / 1000;
+export function summarizeGcode(gcode) {
+  const text = String(gcode || "");
+  const summarizer = createGcodeSummarizer();
+  for (const line of text.split(/\r?\n/)) summarizer.addLine(line);
+  return summarizer.finish();
+}
+
+export function extrusionBounds(gcode) {
+  return summarizeGcode(gcode).extrusion;
 }
 
 export function parseDurationForTest(text) {

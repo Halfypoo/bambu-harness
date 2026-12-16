@@ -1,10 +1,9 @@
 import crypto from "node:crypto";
 import { A1_MINI_BOUNDS, SKIP_BOUNDS_CHECK_VALUE, validateGcode3mfBedBounds, validateGcodeBedBounds } from "./bed-bounds.js";
 import { fail } from "./errors.js";
-import { extractBedTarget, findZipEntry, forEachZipEntryLine, plateGcodePath, readZipEntry, zipEntryCompressedBytes } from "./gcode3mf.js";
+import { extractBedTarget, findZipEntry, forEachZipEntryLine, plateGcodePath, readZipEntry, readZipEntryBytes } from "./gcode3mf.js";
 import { effectiveNozzleRange } from "./filament-defaults.js";
 import { A1_MINI_LIMITS, resolvePrinterLimits } from "./printer-limits.js";
-import zlib from "node:zlib";
 import { LIMITS } from "./allow.js";
 
 function issue(severity, code, message, extra = {}) {
@@ -129,17 +128,10 @@ function readPlateGcodeMd5(buf, plate = 1) {
   return data ? data.toString("utf8").trim().toUpperCase() : null;
 }
 
-function md5OfZipEntry(buf, name, maxBytes = LIMITS.maxPlateGcodeBytes) {
+export function md5OfZipEntry(buf, name, maxBytes = LIMITS.maxPlateGcodeBytes) {
   const entry = findZipEntry(buf, name);
   if (!entry) return null;
-  if (entry.uncompSize > maxBytes) {
-    fail(`zip entry too large to hash: ${name}`, { exitCode: 4, code: "bad_3mf" });
-  }
-  const compressed = zipEntryCompressedBytes(buf, entry);
-  let data;
-  if (entry.method === 0) data = compressed;
-  else if (entry.method === 8) data = zlib.inflateRawSync(compressed);
-  else fail(`unsupported zip compression method ${entry.method} in ${name}`, { exitCode: 4, code: "bad_3mf" });
+  const data = readZipEntryBytes(buf, entry, maxBytes);
   return crypto.createHash("md5").update(data).digest("hex").toUpperCase();
 }
 

@@ -521,8 +521,8 @@ test("check-bounds CLI refuses Y=200 travel plate with exit 4 and JSON ok:false"
   }
 });
 
-test("plate gcode stream ceiling is 1 GiB (not 100 MiB)", () => {
-  assert.equal(LIMITS.maxPlateGcodeBytes, 1024 * 1024 * 1024);
+test("plate gcode stream ceiling is 512 MiB (not 100 MiB)", () => {
+  assert.equal(LIMITS.maxPlateGcodeBytes, 512 * 1024 * 1024);
   assert.ok(LIMITS.maxPlateGcodeBytes > LIMITS.max3mfBytes);
 });
 

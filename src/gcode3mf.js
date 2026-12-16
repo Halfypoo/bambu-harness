@@ -66,10 +66,23 @@ export function findZipEntry(buf, name) {
 export function readZipEntry(buf, name, maxBytes = LIMITS.maxZipEntryBytes) {
   const entry = findZipEntry(buf, name);
   if (!entry) return null;
+  return readZipEntryBytes(buf, entry, maxBytes);
+}
+
+/** Capped full read of one central-directory entry. Shared by inspect, stream, and hash. */
+export function readZipEntryBytes(buf, entry, maxBytes = LIMITS.maxZipEntryBytes) {
   if (entry.uncompSize > maxBytes) {
     fail(`zip entry too large to inspect: ${entry.name}`, { exitCode: 4, code: "bad_3mf" });
   }
-  return entryBytes(buf, entry, maxBytes);
+  const payload = zipEntryCompressedBytes(buf, entry);
+  if (entry.method === 0) {
+    if (payload.length !== entry.uncompSize) {
+      fail(`zip inflation size mismatch: ${entry.name}`, { exitCode: 4, code: "bad_3mf" });
+    }
+    return payload;
+  }
+  if (entry.method === 8) return inflateCapped(payload, entry, maxBytes);
+  fail(`unsupported zip compression method ${entry.method} in ${entry.name}`, { exitCode: 4, code: "bad_3mf" });
 }
 
 /** Raw local-file payload (still compressed when method is 8). */
@@ -85,26 +98,32 @@ export function zipEntryCompressedBytes(buf, entry) {
   return buf.subarray(start, end);
 }
 
-function entryBytes(buf, entry, maxBytes = LIMITS.maxZipEntryBytes) {
+function inflateCapped(compressed, entry, maxBytes) {
   if (entry.uncompSize > maxBytes) {
     fail(`zip entry too large to inspect: ${entry.name}`, { exitCode: 4, code: "bad_3mf" });
   }
-  const compressed = zipEntryCompressedBytes(buf, entry);
-  if (entry.method === 0) return compressed;
-  if (entry.method === 8) return inflateCapped(compressed, entry, maxBytes);
-  fail(`unsupported zip compression method ${entry.method} in ${entry.name}`, { exitCode: 4, code: "bad_3mf" });
-}
-
-function inflateCapped(compressed, entry, maxBytes) {
   // A declared size of 0 with a real payload is the data-descriptor / zip-bomb shape.
   if (entry.uncompSize === 0 && compressed.length > 0) {
     fail(`zip entry ${entry.name} declares 0 bytes but has a payload`, { exitCode: 4, code: "bad_3mf" });
   }
+  // Real G-code is a few times larger inflated. Enormous ratios are bombs.
+  if (entry.uncompSize > 1024 * 1024) {
+    const ratio = entry.uncompSize / Math.max(entry.compSize, 1);
+    if (ratio > LIMITS.maxZipInflateRatio) {
+      const shown = Math.ceil(ratio);
+      fail(
+        `zip entry ${entry.name} inflates ${shown}x (limit ${LIMITS.maxZipInflateRatio}x); refusing a possible zip bomb`,
+        { exitCode: 4, code: "bad_3mf" },
+      );
+    }
+  }
+  // A lying header must not produce more bytes than it declared.
+  const outputLimit = entry.uncompSize > 0 ? entry.uncompSize : maxBytes;
   let inflated;
   try {
-    inflated = zlib.inflateRawSync(compressed, { maxOutputLength: maxBytes });
+    inflated = zlib.inflateRawSync(compressed, { maxOutputLength: outputLimit });
   } catch {
-    fail(`zip entry ${entry.name} is corrupt or exceeds ${maxBytes} bytes inflated`, { exitCode: 4, code: "bad_3mf" });
+    fail(`zip entry ${entry.name} is corrupt or exceeds ${outputLimit} bytes inflated`, { exitCode: 4, code: "bad_3mf" });
   }
   if (inflated.length > maxBytes) {
     fail(`zip entry too large to inspect: ${entry.name}`, { exitCode: 4, code: "bad_3mf" });
@@ -122,14 +141,7 @@ function inflateCapped(compressed, entry, maxBytes) {
 export function forEachZipEntryLine(buf, name, onLine, { maxBytes = LIMITS.maxPlateGcodeBytes } = {}) {
   const entry = findZipEntry(buf, name);
   if (!entry) return false;
-  if (entry.uncompSize > maxBytes) {
-    fail(`zip entry too large to stream: ${entry.name}`, { exitCode: 4, code: "bad_3mf" });
-  }
-  const compressed = zipEntryCompressedBytes(buf, entry);
-  let data;
-  if (entry.method === 0) data = compressed;
-  else if (entry.method === 8) data = inflateCapped(compressed, entry, maxBytes);
-  else fail(`unsupported zip compression method ${entry.method} in ${entry.name}`, { exitCode: 4, code: "bad_3mf" });
+  const data = readZipEntryBytes(buf, entry, maxBytes);
   const chunkSize = 256 * 1024;
   let carry = "";
   let lineNo = 0;
@@ -238,7 +250,7 @@ export function inspectGcode3mf(buf, plate = 1) {
     const entry = entries.find((item) => item.name === name);
     if (!entry) continue;
     if (entry.uncompSize > LIMITS.maxZipEntryBytes) continue;
-    chunks.push(entryBytes(buf, entry).toString("utf8"));
+    chunks.push(readZipEntryBytes(buf, entry).toString("utf8"));
   }
   const preamble = readPlatePreamble(buf, platePath);
   chunks.push(preamble);

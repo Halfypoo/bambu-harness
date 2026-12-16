@@ -1,7 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import zlib from "node:zlib";
 import { LIMITS } from "./allow.js";
 import { arcBounds, parseWordMap, validateGcodeBedBounds } from "./bed-bounds.js";
 import { fail } from "./errors.js";
@@ -11,7 +10,7 @@ import {
   makeStoredZip,
   plateGcodePath,
   readZipEntry,
-  zipEntryCompressedBytes,
+  readZipEntryBytes,
 } from "./gcode3mf.js";
 import {
   m624ForObjectIndex,
@@ -521,10 +520,7 @@ function normalizeFilamentOptions(filament) {
 }
 
 function inflateEntry(buf, entry) {
-  const compressed = zipEntryCompressedBytes(buf, entry);
-  if (entry.method === 0) return Buffer.from(compressed);
-  if (entry.method === 8) return zlib.inflateRawSync(compressed);
-  fail(`unsupported zip compression method ${entry.method}`, { exitCode: 4, code: "bad_3mf" });
+  return Buffer.from(readZipEntryBytes(buf, entry, LIMITS.maxZipEntryBytes));
 }
 
 function parseObjectIdsOption(value) {
@@ -816,7 +812,7 @@ export function buildPlate(buf, options = {}) {
     if (entry.name !== platePath && entry.uncompSize > LIMITS.maxZipEntryBytes) {
       fail(`source entry too large to rebuild: ${entry.name}`, { exitCode: 4, code: "bad_3mf" });
     }
-    let data = inflateEntry(buf, entry);
+    let data = entry.name === platePath ? null : inflateEntry(buf, entry);
     if (entry.name === platePath) data = gcodeBuf;
     else if (entry.name === `${platePath}.md5`) data = Buffer.from(md5, "utf8");
     else if (entry.name === "Metadata/slice_info.config") {

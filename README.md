@@ -178,7 +178,7 @@ node src/cli.js slice model.stl --layer 0.2 --infill 15 --filament PLA --out mod
 - Destructive or motion commands require `--yes` (`lan print`, `lan stop`, temperature, fan, speed, calibrate actuators, and `lan watch-first-layer --auto-stop`).
 - Prefer `lan status` / `lan diagnose` before retrying a print.
 - Cap (client-side): nozzle ≤ 260°C, bed ≤ 80°C, part fan PWM 0–255.
-- Print file must be `.gcode.3mf` with `Metadata/plate_N.gcode`, ≤ 100 MiB.
+- Print file must be `.gcode.3mf` with `Metadata/plate_N.gcode`, ≤ 100 MiB. Inside it, the plate G-code may unpack to 512 MiB and every other entry to 4 MiB; an entry that unpacks to more than 100 times its compressed size is refused as a possible zip bomb.
 - Every plate must pass the bed-bounds check (travels included) before printing; see **Making plates safely**.
 - LAN host must be one RFC1918 address in `lan.json`. There is no discovery or scan.
 - Do not set `BAMBU_HARNESS_TEST` on a machine that talks to a real printer.
